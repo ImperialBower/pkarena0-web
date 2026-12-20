@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] — 2026-12-20
+
+Upgrades to `pkcore` 0.25.1 (from 0.12.1), for pkcore EPIC-124a, Phase 4.
+
+### Changed
+- **`pkcore` 0.25.1, `rand` 0.10.** pkcore 0.15 split its defaults; the
+  app now also asks for `entropy` (shuffles, player IDs). pkcore wires
+  `getrandom`'s `wasm_js` backend, so the direct `getrandom 0.2` dependency
+  is gone. `rust-version` is `1.100.1`. The release wasm is 2.11 MB.
+- **The button follows TDA Rule 32.** Between hands, `HandBoundary::settle`
+  drops busted players and calls `PokerSession::advance_button()` once.
+  The big blind moves one player per hand, also past a busted seat, and the
+  button may sit on an empty chair (no dealer chip shows there). The old
+  "walk the button to an occupied seat" loop is gone: under pkcore 0.25 each
+  extra move skipped a player's big blind.
+- **Bots play a little differently.** Strong-tier bots use `outs: on` and
+  Monte Carlo equity; pkcore 0.16 stopped scoring a made hand as the nuts
+  and fixed a seed bug. pkcore 0.21 refuses a raise after a short all-in
+  (TDA 47-A); the bot repair ladder then calls.
+- **Fixes from pkcore that reach the table.** A short all-in no longer
+  offers a Check the engine then refuses (0.16). Saved hand histories list
+  the flop in dealt order (0.17).
+
+### Fixed
+- **The game got stuck after an aborted hand.** When the engine fails
+  mid-hand, `step_bot` aborts and refunds the hand. pkcore 0.25.1 then
+  refuses `end_hand` on the reset table, so every "next hand" click showed
+  the same error. `next_hand` now skips the settle step for an aborted hand
+  and deals the next one.
+
 ## [0.2.2] — 2026-10-19
 
 The compact seats follow the table's own width, so `<pk-table>` fits a

@@ -493,6 +493,63 @@ pub fn undo_action() -> String {
     build_game_state()
 }
 
+/// The work between two hands: drop busted players and move the button.
+struct HandBoundary;
+
+impl HandBoundary {
+    /// Errors only when a hand is still in progress (`HandInProgress`).
+    fn settle(session: &mut PokerSession) -> Result<(), pkcore::PKError> {
+        session.eliminate_busted();
+        // pkcore 0.25 (TDA Rule 32): one call moves the big blind to the next
+        // player, even past busted seats. The button may sit on an empty
+        // chair (dead button); moving it again would skip a big blind.
+        session.advance_button()?;
+        // pkcore's Table::reset() does not clear event_log, so it accumulates
+        // across every hand. Clear it after the hand history snapshot and the
+        // button move (which reads the last big blind from the log).
+        session.table.event_log.clear();
+        Ok(())
+    }
+
+    /// Settles the table, then deals the next hand. Returns `GameState` JSON.
+    fn deal_next() -> String {
+        let settle_result: Option<String> = SESSION.with(|s| {
+            s.borrow_mut()
+                .as_mut()
+                .and_then(|session| HandBoundary::settle(session).err())
+                .map(|e| e.to_string())
+        });
+
+        if let Some(err) = settle_result {
+            return error_state(&err);
+        }
+
+        let funded = SESSION.with(|s| s.borrow().as_ref().map_or(0, |sess| sess.count_funded()));
+
+        if funded < 2 {
+            PHASE.with(|p| *p.borrow_mut() = SessionPhase::SessionOver);
+            return build_game_state();
+        }
+
+        let start_result: Option<String> = SESSION.with(|s| {
+            if let Some(session) = s.borrow_mut().as_mut() {
+                session.start_hand().err().map(|e| e.to_string())
+            } else {
+                Some("No active session".to_string())
+            }
+        });
+
+        if let Some(err) = start_result {
+            return error_state(&err);
+        }
+
+        notify_bots_new_hand();
+
+        PHASE.with(|p| *p.borrow_mut() = SessionPhase::BotsActing);
+        build_game_state()
+    }
+}
+
 /// Advance from a completed hand to the next one.
 ///
 /// Calls `end_hand`, removes busted players, moves the button, and deals a
@@ -505,6 +562,17 @@ pub fn next_hand() -> String {
     }
     // Undo does not cross hand boundaries: chips are about to be distributed.
     HISTORY.with(|h| h.borrow_mut().clear());
+
+    // An aborted hand (`step_bot`) already refunded and reset the table, and
+    // pkcore 0.25.1 refuses `end_hand` there: nothing to settle or record.
+    let aborted = SESSION.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|session| !session.is_hand_in_progress())
+    });
+    if aborted {
+        return HandBoundary::deal_next();
+    }
 
     // ── Snapshot everything we need BEFORE end_hand() mucks cards ────────────
     struct PreEnd {
@@ -547,7 +615,13 @@ pub fn next_hand() -> String {
                             .join(" ");
                         if s.is_empty() { None } else { Some(s) }
                     });
-                    Some((seat_num, seat.player.handle.clone(), starting, hole_str, Some(seat.player.id)))
+                    Some((
+                        seat_num,
+                        seat.player.handle.clone(),
+                        starting,
+                        hole_str,
+                        Some(seat.player.id),
+                    ))
                 })
                 .collect();
 
@@ -707,65 +781,7 @@ pub fn next_hand() -> String {
         });
     }
 
-    // pkcore's Table::reset() does not clear event_log, so it accumulates
-    // across every hand.  Clear it here, after the hand history snapshot has
-    // been recorded, so each new hand starts with a clean log.
-    SESSION.with(|s| {
-        if let Some(session) = s.borrow_mut().as_mut() {
-            session.table.event_log.clear();
-        }
-    });
-
-    SESSION.with(|s| {
-        if let Some(session) = s.borrow_mut().as_mut() {
-            session.eliminate_busted();
-            session.table.button_up();
-            // pkcore's Table::button_up() increments by 1 mod the full
-            // seat array (9), not the next occupied seat.  After busts leave
-            // gaps, determine_small_blind() resolves the button to the first
-            // occupied seat at-or-after that index, so a head-up pair on
-            // seats 0 and 7 ends up with seat 7 paying SB on 7 of every 9
-            // button positions.  Walk the button forward until it lands on
-            // an occupied seat to restore fair blind alternation.
-            let total = session.table.seats.0.len();
-            for _ in 0..total {
-                let idx = session.table.button;
-                let occupied = session
-                    .table
-                    .seats
-                    .get_seat(idx)
-                    .is_some_and(|seat| !seat.is_empty());
-                if occupied {
-                    break;
-                }
-                session.table.button_up();
-            }
-        }
-    });
-
-    let funded = SESSION.with(|s| s.borrow().as_ref().map_or(0, |sess| sess.count_funded()));
-
-    if funded < 2 {
-        PHASE.with(|p| *p.borrow_mut() = SessionPhase::SessionOver);
-        return build_game_state();
-    }
-
-    let start_result: Option<String> = SESSION.with(|s| {
-        if let Some(session) = s.borrow_mut().as_mut() {
-            session.start_hand().err().map(|e| e.to_string())
-        } else {
-            Some("No active session".to_string())
-        }
-    });
-
-    if let Some(err) = start_result {
-        return error_state(&err);
-    }
-
-    notify_bots_new_hand();
-
-    PHASE.with(|p| *p.borrow_mut() = SessionPhase::BotsActing);
-    build_game_state()
+    HandBoundary::deal_next()
 }
 
 /// Return the current game state as JSON without advancing anything.
@@ -1419,7 +1435,13 @@ pub fn step_bot() -> String {
             let (action, call_amount, allin_chips, name, hole_cards) = SESSION.with(|s| {
                 let session_ref = s.borrow();
                 let Some(session) = session_ref.as_ref() else {
-                    return (PlayerAction::Fold, 0usize, 0usize, String::new(), Vec::new());
+                    return (
+                        PlayerAction::Fold,
+                        0usize,
+                        0usize,
+                        String::new(),
+                        Vec::new(),
+                    );
                 };
                 let call_amt = session.table.to_call(seat);
                 let chips = session
@@ -1784,7 +1806,9 @@ fn seat_to_player_view(
         }
     };
 
-    let stats = registry.and_then(|r| r.get(s.player.id)).and_then(hud_stats);
+    let stats = registry
+        .and_then(|r| r.get(s.player.id))
+        .and_then(hud_stats);
 
     PlayerView {
         seat,
@@ -2461,7 +2485,10 @@ fn attach_archetype_playbook(profile: BotProfile) -> BotProfile {
             PositionRanges::tight_passive_six_max(),
             PositionRanges::gto_nine_max(),
         ),
-        _ => (PositionRanges::gto_six_max(), PositionRanges::gto_nine_max()),
+        _ => (
+            PositionRanges::gto_six_max(),
+            PositionRanges::gto_nine_max(),
+        ),
     };
 
     let mut playbook = Playbook::new();
@@ -2709,7 +2736,7 @@ mod decider_path_parity_tests {
                     if session.count_funded() < 2 {
                         break;
                     }
-                    session.table.button_up();
+                    session.advance_button().expect("no hand in progress");
                     session.start_hand().expect("failed to start next hand");
                     hands_completed += 1;
                 }
@@ -2724,13 +2751,11 @@ mod decider_path_parity_tests {
                     // decider) evaluated on the SAME state with clones of the
                     // live RNG, so neither consumes the stream before the other.
                     let mut rng_convenience = rng.clone();
-                    let via_convenience =
-                        profile.decide(&session.table, 1, &mut rng_convenience);
+                    let via_convenience = profile.decide(&session.table, 1, &mut rng_convenience);
 
                     let mut rng_decider = rng.clone();
                     let snapshot = TableSnapshot::from_table(&session.table, 1);
-                    let via_decider =
-                        rule.decide_seeded(&profile, &snapshot, &mut rng_decider);
+                    let via_decider = rule.decide_seeded(&profile, &snapshot, &mut rng_decider);
 
                     assert_eq!(
                         via_convenience, via_decider,
@@ -2812,7 +2837,10 @@ mod repair_ladder_tests {
         let table = Table::nlh_from_seats(seats, ForcedBets::new(50, 100));
         let mut session = PokerSession::new(table);
         session.start_hand().expect("failed to start hand");
-        let seat = session.next_actor().expect("next_actor").expect("a seat should be to act preflop");
+        let seat = session
+            .next_actor()
+            .expect("next_actor")
+            .expect("a seat should be to act preflop");
         (session, seat)
     }
 
@@ -2953,7 +2981,7 @@ mod stats_plumbing_tests {
                     if session.count_funded() < 2 {
                         break;
                     }
-                    session.table.button_up();
+                    session.advance_button().expect("no hand in progress");
                     session.start_hand().expect("failed to start next hand");
                     hands_completed += 1;
                 }
@@ -3122,7 +3150,7 @@ mod stats_injection_tests {
 #[cfg(test)]
 mod adaptive_wrapping_tests {
     use super::*;
-    use pkcore::bot::exploit::{ExploitConfig, adjust_profile};
+    use pkcore::bot::exploit::ExploitConfig;
     use pkcore::bot::table_snapshot::SeatInfo;
     use pkcore::games::GamePhase;
     use pkcore::games::betting_structure::{BetTier, BettingStructure};
@@ -3257,9 +3285,9 @@ mod adaptive_wrapping_tests {
         // preferred_bet_sizes differ from the rule's value bet sizing).
         let profile = BotProfile::default_profiles()
             .into_iter()
-            .find(|p| adjust_profile(p, &snap_stats, &cfg) != *p)
+            .find(|p| cfg.adjust_profile(p, &snap_stats) != *p)
             .expect("at least one default profile must be exploitably adjusted");
-        let adjusted = adjust_profile(&profile, &snap_stats, &cfg);
+        let adjusted = cfg.adjust_profile(&profile, &snap_stats);
         assert_ne!(
             adjusted, profile,
             "the exploit config must materially adjust the chosen profile"
@@ -3371,7 +3399,10 @@ mod bot_bundle_fixture {
         // JokerDecider morphs into pkcore default profiles each hand.
         for p in &parsed {
             if p.name == "joker" {
-                assert!(p.decision.is_default(), "joker should keep the default decision block");
+                assert!(
+                    p.decision.is_default(),
+                    "joker should keep the default decision block"
+                );
             } else {
                 assert_eq!(
                     p.decision,
@@ -3645,14 +3676,10 @@ mod difficulty_ordering_tests {
 
             while let Some(seat) = session.next_actor().expect("next_actor") {
                 let action = {
-                    let snapshot = TableSnapshot::from_table_with_stats(
-                        &session.table,
-                        seat,
-                        &registry,
-                    );
+                    let snapshot =
+                        TableSnapshot::from_table_with_stats(&session.table, seat, &registry);
                     let m = &mut seats[seat as usize];
-                    m.decider
-                        .decide_seeded(&m.profile, &snapshot, &mut rng)
+                    m.decider.decide_seeded(&m.profile, &snapshot, &mut rng)
                 };
                 // Same escalating repair ladder as production step_bot().
                 apply_bot_action(&mut session, seat, &action);
@@ -3694,7 +3721,7 @@ mod difficulty_ordering_tests {
                 registry.ingest_hand(&hh);
             }
             session.table.event_log.clear();
-            session.table.button_up();
+            session.advance_button().expect("no hand in progress");
 
             // Cash-mode reset: bank the hand's result, restore 100 BB.
             for (i, net) in nets.iter_mut().enumerate() {
@@ -4062,11 +4089,7 @@ mod position_awareness_tests {
                 let actions = |snap: &TableSnapshot| -> Vec<PlayerAction> {
                     (0u64..512)
                         .map(|seed| {
-                            rule.decide_seeded(
-                                profile,
-                                snap,
-                                &mut SmallRng::seed_from_u64(seed),
-                            )
+                            rule.decide_seeded(profile, snap, &mut SmallRng::seed_from_u64(seed))
                         })
                         .collect()
                 };
@@ -4083,7 +4106,6 @@ mod position_awareness_tests {
             );
         }
     }
-
 }
 
 // ── EPIC-50 Phase 3: browser-equity adoption ──────────────────────────────────
@@ -4098,7 +4120,13 @@ mod equity_adoption_tests {
     /// opponents, so the real multi-way equity engine sees a full field and
     /// prices the hand well below the proxy's opponent-blind absolute-rank
     /// estimate. `to_call`/`pot` set the pot-odds the decision compares against.
-    fn multiway_snapshot(hole: &str, board: &str, to_call: usize, pot: usize, villains: u8) -> TableSnapshot<'static> {
+    fn multiway_snapshot(
+        hole: &str,
+        board: &str,
+        to_call: usize,
+        pot: usize,
+        villains: u8,
+    ) -> TableSnapshot<'static> {
         let n = villains + 1;
         let stacks: Vec<SeatInfo> = (0..n)
             .map(|i| SeatInfo {
@@ -4260,7 +4288,10 @@ mod undo_tests {
         let after: Value = serde_json::from_str(&undo_action()).unwrap();
         assert_eq!(after["can_undo"], Value::Bool(false));
         assert_eq!(after["hand_number"], before["hand_number"]);
-        assert!(after.get("error").is_none(), "no-op undo must not set an error");
+        assert!(
+            after.get("error").is_none(),
+            "no-op undo must not set an error"
+        );
     }
 }
 
@@ -4315,7 +4346,11 @@ mod legal_action_tests {
 
     #[test]
     fn check_and_bet_translate_too() {
-        let actions = [PlayerAction::Check, PlayerAction::Bet(100), PlayerAction::AllIn];
+        let actions = [
+            PlayerAction::Check,
+            PlayerAction::Bet(100),
+            PlayerAction::AllIn,
+        ];
         assert_eq!(legal_action_names(&actions), vec!["Check", "Bet", "AllIn"]);
     }
 
@@ -4394,5 +4429,64 @@ mod legal_action_tests {
         let utg = t.determine_utg();
         t.apply_action(utg, PlayerAction::Fold).expect("fold");
         assert!(legal_action_names(&t.legal_actions(utg)).is_empty());
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod hand_boundary_tests {
+    use super::*;
+
+    /// TDA Rule 32 (pkcore 0.20.2+): when the small blind busts, the big
+    /// blind still moves to the next player, and the button may sit on the
+    /// empty chair. Moving the button more than once skips a big blind.
+    #[test]
+    fn settle__small_blind_busts__big_blind_moves_one_player() {
+        let seats = Seats::new(
+            (0..4)
+                .map(|i| Seat::new(Player::new_with_chips(format!("p{i}"), 10_000)))
+                .collect(),
+        );
+        let mut session = PokerSession::new(Table::nlh_from_seats(seats, ForcedBets::new(50, 100)));
+        session.start_hand().expect("first hand starts");
+        let small_blind = session.table.determine_small_blind();
+        let big_blind = session.table.determine_big_blind();
+        session.abort_hand().expect("hand unwinds");
+        if let Some(seat) = session.table.seats.get_seat_mut(small_blind) {
+            seat.player.chips = 0;
+        }
+
+        HandBoundary::settle(&mut session).expect("no hand in progress");
+
+        assert_eq!(
+            session.table.determine_big_blind(),
+            (big_blind + 1) % 4,
+            "small blind was {small_blind}, big blind was {big_blind}"
+        );
+    }
+
+    /// `step_bot` aborts a hand on an engine error and sets `HandComplete`.
+    /// pkcore 0.25.1 refuses `end_hand` on the reset table, so `next_hand`
+    /// must skip it and deal the next hand, or every click repeats the error.
+    #[test]
+    fn next_hand__after_an_aborted_hand__deals_the_next_hand() {
+        init_game(1.0);
+        SESSION.with(|s| {
+            s.borrow_mut()
+                .as_mut()
+                .expect("session")
+                .abort_hand()
+                .expect("hand unwinds");
+        });
+        PHASE.with(|p| *p.borrow_mut() = SessionPhase::HandComplete);
+
+        next_hand();
+
+        assert!(SESSION.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_some_and(PokerSession::is_hand_in_progress)
+        }));
+        assert!(PHASE.with(|p| *p.borrow()) != SessionPhase::HandComplete);
     }
 }
