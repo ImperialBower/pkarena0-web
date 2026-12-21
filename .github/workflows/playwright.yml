@@ -7,7 +7,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest became 26.04, which Playwright 1.59 cannot install deps for.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
