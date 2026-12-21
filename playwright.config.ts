@@ -24,8 +24,10 @@ export default defineConfig({
   ],
 
   webServer: {
-    command: 'python3 -m http.server 8080',
-    cwd: path.join(__dirname, 'www'),
+    // Not `python3 -m http.server`: its backlog of 5 drops connections under
+    // parallel workers (pages stall on "Loading WASM…").
+    command: 'python3 scripts/test_server.py 8080 www',
+    cwd: __dirname,
     url: 'http://localhost:8080',
     reuseExistingServer: !process.env.CI,
     timeout: 10_000,
