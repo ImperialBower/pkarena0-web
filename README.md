@@ -33,7 +33,7 @@ JSON back — no state is passed back to Rust from the browser.
 
 ## Prerequisites
 
-- [Rust](https://rustup.rs/) (stable, ≥ 1.94.1) with the `wasm32-unknown-unknown` target:
+- [Rust](https://rustup.rs/) (stable, ≥ 1.100.1; pkcore 0.25 needs it) with the `wasm32-unknown-unknown` target:
 
   ```
   rustup target add wasm32-unknown-unknown
